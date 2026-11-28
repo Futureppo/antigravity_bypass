@@ -88,6 +88,28 @@ func samplePEWithLimit(limit uint32) []byte {
 	return b
 }
 
+func putLEA(text []byte, pos int, modrm byte, target uint32) {
+	text[pos], text[pos+1], text[pos+2] = 0x48, 0x8d, modrm
+	binary.LittleEndian.PutUint32(text[pos+3:], target-(0x1000+uint32(pos)+7))
+}
+
+// Desktop 2.36.0 shares one error block between two string references while the
+// second tool-count check has its own reference.
+func samplePE236() []byte {
+	b := samplePE()
+	c := b[0x200:0x600]
+	for i := 0x50; i < 0x90; i++ {
+		c[i] = 0x90
+	}
+	putLEA(c, 0x50, 0x05, 0x2010) // LEA RAX, string
+	copy(c[0x57:], []byte{0xbb, 0x1a, 0, 0, 0})
+	copy(c[0x5c:], []byte{0xe8, 0, 0, 0, 0})
+	copy(c[0x68:], []byte{0x48, 0xc7, 0x40, 0x08, 0x1a, 0, 0, 0})
+	putLEA(c, 0x70, 0x15, 0x2010) // LEA RDX, string
+	c[0x8f] = 0xc3
+	return b
+}
+
 func TestBinaryPatching(t *testing.T) {
 	source := samplePE()
 	updated, messages, err := planLanguageServer(source)
@@ -117,6 +139,31 @@ func TestBinaryPatching(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("migration %d: %v", limit, err)
 		}
+	}
+}
+
+func TestBinaryPatchingSharedErrorReferences(t *testing.T) {
+	source := samplePE236()
+	layout, err := readBinaryLayout(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := errorReferencesX86(source, layout); len(refs) != 3 {
+		t.Fatalf("got %d error references, want 3", len(refs))
+	}
+	updated, messages, err := planLanguageServer(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("got %d sites", len(messages))
+	}
+	want := bytes.Clone(source)
+	for _, off := range []int{0x223, 0x323} {
+		binary.LittleEndian.PutUint32(want[off:], 8192)
+	}
+	if !bytes.Equal(updated, want) {
+		t.Fatal("changed bytes outside the two tool-count immediates")
 	}
 }
 

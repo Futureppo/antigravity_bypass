@@ -1,6 +1,6 @@
 # Antigravity desktop 2.33.0 compatibility
 
-Verified on 2026-11-20 against the official **Antigravity App 2.33.0** packages for Windows, Linux, and macOS, both x64 and ARM64. This is the current desktop release sequence; the previously verified 2.13.0 layout remains supported by the same structural checks.
+Verified on 2026-11-20 against the official **Antigravity App 2.33.0** packages for Windows, Linux, and macOS, both x64 and ARM64. The later [2.36.0](compatibility-desktop-2.36.0.md) release adds a third error-string reference while keeping two checks; the previously verified 2.13.0 layout and this 2.33.0 layout remain supported by the same structural checks.
 
 ## Package identity
 

@@ -1,6 +1,6 @@
 # Antigravity desktop 2.13.0 compatibility
 
-Verified on 2026-09-15 against the standalone **Windows x64** desktop app, build `2.13.0-6362815968182272`. This historical record adds 2.13.0 Windows x64 support alongside [IDE 2.5.5](compatibility-2.5.5.md). Later releases add Linux, macOS, ARM64, IDE 2.7.0/2.8.0, CLI 1.5.x, and desktop 2.33.0; see the current README for the full matrix.
+Verified on 2026-09-15 against the standalone **Windows x64** desktop app, build `2.13.0-6362815968182272`. This historical record adds 2.13.0 Windows x64 support alongside [IDE 2.5.5](compatibility-2.5.5.md). Later releases add Linux, macOS, ARM64, IDE 2.7.0/2.8.0, CLI 1.5.x, and desktop 2.33.0/2.36.0; see the current README for the full matrix.
 
 ## Official package
 

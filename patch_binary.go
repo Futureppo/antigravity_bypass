@@ -139,35 +139,59 @@ func errorReferences(data []byte, layout binaryLayout) []int {
 	return errorReferencesX86(data, layout)
 }
 
-// errorReferences requires both the address of the actual Go format string and
-// its length argument. Identical bytes in data sections are never executable candidates.
+// errorReferences requires the address of the actual Go format string and its
+// length argument. Identical bytes in data sections are never executable candidates.
 func errorReferencesX86(data []byte, layout binaryLayout) []int {
-	addresses := make(map[uint64]bool)
-	for _, s := range layout.sections {
-		section := data[s.offset : s.offset+s.size]
-		for pos := 0; pos < len(section); {
-			i := bytes.Index(section[pos:], []byte(toolCountError))
-			if i < 0 {
-				break
-			}
-			i += pos
-			addresses[s.address+uint64(i)] = true
-			pos = i + len(toolCountError)
-		}
-	}
+	addresses := stringAddresses(data, layout)
 	t := layout.text
 	code := data[t.offset : t.offset+t.size]
 	var refs []int
-	for i := 0; i+12 <= len(code); i++ {
-		if !bytes.Equal(code[i:i+3], []byte{0x48, 0x8d, 0x1d}) || code[i+7] != 0xb9 || binary.LittleEndian.Uint32(code[i+8:]) != uint32(len(toolCountError)) {
+	for i := 0; i+7 <= len(code); i++ {
+		if code[i]&0xf8 != 0x48 || code[i+1] != 0x8d || code[i+2]&0xc7 != 0x05 {
+			continue
+		}
+		inst, err := x86asm.Decode(code[i:], 64)
+		if err != nil || inst.Op != x86asm.LEA || inst.Len != 7 {
 			continue
 		}
 		address := int64(t.address) + int64(i) + 7 + int64(int32(binary.LittleEndian.Uint32(code[i+3:])))
-		if address >= 0 && addresses[uint64(address)] {
+		if address >= 0 && addresses[uint64(address)] && usesToolCountLength(code, i) {
 			refs = append(refs, i)
 		}
 	}
 	return refs
+}
+
+func x86Immediate(inst x86asm.Inst) (int64, bool) {
+	for _, arg := range inst.Args {
+		if imm, ok := arg.(x86asm.Imm); ok {
+			return int64(imm), true
+		}
+	}
+	return 0, false
+}
+
+func usesToolCountLength(code []byte, ref int) bool {
+	check := func(start int) bool {
+		inst, err := x86asm.Decode(code[start:], 64)
+		if err != nil || inst.Op != x86asm.MOV {
+			return false
+		}
+		value, ok := x86Immediate(inst)
+		return ok && value == int64(len(toolCountError))
+	}
+	if ref+7 < len(code) && check(ref+7) {
+		return true
+	}
+	for start := ref - 15; start < ref; start++ {
+		if start < 0 {
+			continue
+		}
+		if inst, err := x86asm.Decode(code[start:], 64); err == nil && start+inst.Len == ref && check(start) {
+			return true
+		}
+	}
+	return false
 }
 
 func stringAddresses(data []byte, layout binaryLayout) map[uint64]bool {
@@ -294,12 +318,12 @@ func findLimitSitesARM64(data []byte, layout binaryLayout, supportedLimits ...ui
 		supportedLimits = []uint32{100, 128, 512, 800, toolLimit}
 	}
 	refs := errorReferencesARM64(data, layout)
-	if len(refs) != 2 {
-		return nil, fmt.Errorf("需要确认两处工具数量报错引用，实际找到 %d 处；不使用旧版全局指令替换", len(refs))
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("未找到工具数量报错引用；不使用旧版全局指令替换")
 	}
 	t := layout.text
 	code := data[t.offset : t.offset+t.size]
-	byRef := make(map[int][]limitSite)
+	sites := make(map[int]limitSite)
 	for i := 0; i+8 <= len(code); i += 4 {
 		value, ok := arm64CMPImmediate(binary.LittleEndian.Uint32(code[i:]))
 		if !ok {
@@ -330,24 +354,20 @@ func findLimitSitesARM64(data []byte, layout binaryLayout, supportedLimits ...ui
 				continue
 			}
 			if isErrorBlockARM64(code, start, ref) {
-				byRef[ref] = append(byRef[ref], limitSite{offset: t.offset + i, original: value})
+				sites[t.offset+i] = limitSite{offset: t.offset + i, original: value}
+				break
 			}
 		}
 	}
-	var sites []limitSite
-	for _, ref := range refs {
-		if len(byRef[ref]) != 1 {
-			return nil, fmt.Errorf("工具报错引用 0x%x 对应 %d 个检查，无法安全确定目标", t.offset+ref, len(byRef[ref]))
-		}
-		sites = append(sites, byRef[ref][0])
+	result := make([]limitSite, 0, len(sites))
+	for _, site := range sites {
+		result = append(result, site)
 	}
-	sort.Slice(sites, func(i, j int) bool { return sites[i].offset < sites[j].offset })
-	for i := 1; i < len(sites); i++ {
-		if sites[i].offset == sites[i-1].offset {
-			return nil, fmt.Errorf("多个报错引用共享同一检查，未修改")
-		}
+	sort.Slice(result, func(i, j int) bool { return result[i].offset < result[j].offset })
+	if len(result) != 2 {
+		return nil, fmt.Errorf("需要确认两处工具数量检查，实际找到 %d 处；不使用旧版全局指令替换", len(result))
 	}
-	return sites, nil
+	return result, nil
 }
 
 // Verify that the conditional branch leads directly into the error's argument
@@ -386,12 +406,12 @@ func findLimitSitesX86(data []byte, layout binaryLayout, supportedLimits ...uint
 		supportedLimits = []uint32{100, 128, 512, 114514, toolLimit}
 	}
 	refs := errorReferencesX86(data, layout)
-	if len(refs) != 2 {
-		return nil, fmt.Errorf("需要确认两处工具数量报错引用，实际找到 %d 处；不使用旧版全局指令替换", len(refs))
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("未找到工具数量报错引用；不使用旧版全局指令替换")
 	}
 	t := layout.text
 	code := data[t.offset : t.offset+t.size]
-	byRef := make(map[int][]limitSite)
+	sites := make(map[int]limitSite)
 	for i := 0; i+13 <= len(code); i++ {
 		// CMP r64, imm32. 128/512 require imm32, unlike the obsolete CMP ...,100 signature.
 		if (code[i] != 0x48 && code[i] != 0x49) || code[i+1] != 0x81 || code[i+2] < 0xf8 {
@@ -426,30 +446,34 @@ func findLimitSitesX86(data []byte, layout binaryLayout, supportedLimits ...uint
 		for _, ref := range refs {
 			start := target                           // JG enters the error block.
 			if condition == 0xe || condition == 0x6 { // JLE/JBE skips the returning error block.
-				if target <= ref+12 || target-end > 256 || code[target-1] != 0xc3 {
+				if target <= ref+12 || target-end > 256 || !returnsBefore(code, end, target) {
 					continue
 				}
 				start = end
 			}
 			if isErrorBlock(code, start, ref) {
-				byRef[ref] = append(byRef[ref], limitSite{t.offset + i + 3, value})
+				sites[t.offset+i+3] = limitSite{offset: t.offset + i + 3, original: value}
+				break
 			}
 		}
 	}
-	var sites []limitSite
-	for _, ref := range refs {
-		if len(byRef[ref]) != 1 {
-			return nil, fmt.Errorf("工具报错引用 0x%x 对应 %d 个检查，无法安全确定目标", t.offset+ref, len(byRef[ref]))
-		}
-		sites = append(sites, byRef[ref][0])
+	result := make([]limitSite, 0, len(sites))
+	for _, site := range sites {
+		result = append(result, site)
 	}
-	sort.Slice(sites, func(i, j int) bool { return sites[i].offset < sites[j].offset })
-	for i := 1; i < len(sites); i++ {
-		if sites[i].offset == sites[i-1].offset {
-			return nil, fmt.Errorf("多个报错引用共享同一检查，未修改")
-		}
+	sort.Slice(result, func(i, j int) bool { return result[i].offset < result[j].offset })
+	if len(result) != 2 {
+		return nil, fmt.Errorf("需要确认两处工具数量检查，实际找到 %d 处；不使用旧版全局指令替换", len(result))
 	}
-	return sites, nil
+	return result, nil
+}
+
+func returnsBefore(code []byte, start, target int) bool {
+	lo := target - 16
+	if lo < start {
+		lo = start
+	}
+	return bytes.LastIndexByte(code[lo:target], 0xc3) >= 0
 }
 
 func planLanguageServer(data []byte, supportedLimits ...uint32) ([]byte, []string, error) {
